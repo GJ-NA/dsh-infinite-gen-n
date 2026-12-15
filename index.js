@@ -257,16 +257,37 @@ async function patchApplyAll(core, options = {}) {
 async function patchRevertAll(core, options = {}) {
   const r = await core.revertAllHosts({});
   const reverted = (r.reverted || []).length;
+  // 还原不只要撤补丁，还要把「一键破甲」解包出来的 resources\app 删掉、
+  // 并把 app.asar.bak 改回 app.asar —— 这样重启后加载的才是官方原版密封包。
+  let restore = null;
+  try {
+    restore = typeof core.restoreDesktopToOriginal === "function"
+      ? core.restoreDesktopToOriginal({})
+      : null;
+  } catch (e) {
+    restore = { ok: false, error: String((e && e.message) || e) };
+  }
+  const needRestore = Boolean(restore && restore.ok !== false && (restore.appDirExists || restore.bakExists));
   const shouldRestart = Boolean(
     options.allowRestart &&
-      reverted > 0 &&
-      typeof core.canRestartDesktop === "function" &&
-      core.canRestartDesktop({}) &&
-      typeof core.restartDesktopHost === "function",
+      needRestore &&
+      typeof core.restoreDesktopToOriginal === "function",
   );
   return {
     reverted,
+    restoring: needRestore,
     restarting: shouldRestart,
+    restore: restore
+      ? {
+          asar: restore.asar || "",
+          bak: restore.bak || "",
+          appDir: restore.appDir || "",
+          appDirExists: restore.appDirExists === true,
+          bakExists: restore.bakExists === true,
+          alreadyClean: restore.alreadyClean === true,
+          error: restore.error || "",
+        }
+      : null,
     errors: (r.errors || []).map(([p, e]) => ({ path: p, error: String(e) })),
   };
 }
@@ -1093,22 +1114,37 @@ function registerScopeRoute(ctx, config) {
         : await patchApplyAll(patchCore, { allowRestart: true });
       send(res, 200, Object.assign({ ok: true }, out));
       if (out && out.restarting) {
-        const restarter = typeof patchCore.restartDesktopHost === "function"
-          ? () => patchCore.restartDesktopHost({ ctx, requireClean: action !== "revert" })
-          : typeof patchCore.restartSealedDesktopIfNeeded === "function"
-            ? () => patchCore.restartSealedDesktopIfNeeded({ ctx })
-            : null;
-        if (restarter) {
+        if (action === "revert") {
+          // 还原：删 resources\app + app.asar.bak→app.asar 交给退出后脚本，
+          // 脚本会强制结束 DSH 并重新拉起官方原版（与破甲同一套强制重启）。
           setTimeout(() => {
             try {
-              const r = restarter();
-              if (r && r.restarting === false) {
-                console.warn("[dsh-infinite-gen-n] desktop restart skipped:", JSON.stringify(r));
+              const rr = patchCore.restoreDesktopToOriginal({ schedule: true, ctx });
+              if (rr && rr.ok === false) {
+                console.warn("[dsh-infinite-gen-n] restore schedule failed:", JSON.stringify(rr));
               }
             } catch (e) {
-              console.error("[dsh-infinite-gen-n] desktop restart failed:", e);
+              console.error("[dsh-infinite-gen-n] restore schedule failed:", e);
             }
           }, 400);
+        } else {
+          const restarter = typeof patchCore.restartDesktopHost === "function"
+            ? () => patchCore.restartDesktopHost({ ctx, requireClean: action !== "revert" })
+            : typeof patchCore.restartSealedDesktopIfNeeded === "function"
+              ? () => patchCore.restartSealedDesktopIfNeeded({ ctx })
+              : null;
+          if (restarter) {
+            setTimeout(() => {
+              try {
+                const r = restarter();
+                if (r && r.restarting === false) {
+                  console.warn("[dsh-infinite-gen-n] desktop restart skipped:", JSON.stringify(r));
+                }
+              } catch (e) {
+                console.error("[dsh-infinite-gen-n] desktop restart failed:", e);
+              }
+            }, 400);
+          }
         }
       }
     } catch (e) {
