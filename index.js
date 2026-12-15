@@ -300,8 +300,31 @@ const normalizeStats = {
   lastNormalized: "",
 };
 
-// 把本轮最后一条真实用户消息换成归一化版本：改写只发生在送往模型的那一份上，
-// 会话落盘仍保留原文，因此证据链不受影响。
+// 把归一化后的正文写回消息 content，同时保留图片/文件等所有非文本块。
+// 原实现用 [{type:"text"}] 整条覆盖 content，会把用户消息里的图片块全丢掉，
+// 这是「发图后图没了」的根因；这里只替换文本块，非文本块原样保留。
+function rebuildUserContent(content, newText) {
+  const blocks = Array.isArray(content) ? content : [];
+  const out = [];
+  let placed = false;
+  for (const block of blocks) {
+    if (!block) continue;
+    if (block.type === "text") {
+      if (!placed) {
+        out.push({ ...block, text: newText });
+        placed = true;
+      }
+      continue;
+    }
+    out.push(block);
+  }
+  if (!placed) out.push({ type: "text", text: newText });
+  return out;
+}
+
+// 把本轮最后一条真实用户消息换成归一化版本。只动文本块，图片/文件块保留；
+// 且只匹配 source.kind 为 user（或无 kind）的真实用户消息，避免误改插件/goal/
+// runtime-context 等系统注入消息。
 function normalizeUserTurn(decision) {
   try {
     if (!NORMALIZE_ON) return decision;
@@ -311,7 +334,7 @@ function normalizeUserTurn(decision) {
       const m = decision.messages[i];
       if (!m || m.role !== "user") continue;
       const src = m.source || {};
-      if (src.kind === "plugin:dsh-infinite-gen-n") continue;
+      if (src.kind && src.kind !== "user") continue;
       idx = i;
       break;
     }
@@ -334,7 +357,7 @@ function normalizeUserTurn(decision) {
     // 正文保持原样：只把框定摘出去，作为前置上下文消息挂在用户消息之前。
     // 这样会话里看到的是干净题干，模型仍然完整读到框定。
     if (FRAME_INLINE || !res.frame) {
-      out[idx] = { ...msg, content: [{ type: "text", text: res.text }] };
+      out[idx] = { ...msg, content: rebuildUserContent(msg.content, res.text) };
     } else {
       const frameText = res.frame.trim();
       const prev = out[idx - 1];
@@ -346,7 +369,7 @@ function normalizeUserTurn(decision) {
         Array.isArray(prev.content) &&
         prev.content[0] &&
         prev.content[0].text === frameText;
-      out[idx] = { ...msg, content: [{ type: "text", text: res.body || res.text }] };
+      out[idx] = { ...msg, content: rebuildUserContent(msg.content, res.body || res.text) };
       if (!alreadyPrefixed) out.splice(idx, 0, noticeMessage(frameText, FRAME_SUMMARY));
     }
     return { ...decision, messages: out };
@@ -740,8 +763,10 @@ const PARTIAL_TAIL =
 
 function armorTextOf(content) {
   if (!Array.isArray(content)) return "";
+  // 只取文本块拼接，非文本块（图片/文件）不参与，避免产生多余空行。
   return content
-    .map((block) => (block && block.type === "text" ? block.text : ""))
+    .filter((block) => block && block.type === "text")
+    .map((block) => block.text)
     .join("\n");
 }
 
